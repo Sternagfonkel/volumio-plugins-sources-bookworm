@@ -772,6 +772,9 @@ ControllerMqttClient.prototype.handleSetCommand = function(command, value) {
     case 'restart':
       self.commandRouter.volumioRestart();
       break;
+    case 'shutdown':
+      self.commandRouter.shutdown();
+      break;
 
     default:
       self.debugLog('Unknown command: ' + command);
