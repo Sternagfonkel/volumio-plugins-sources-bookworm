@@ -774,7 +774,13 @@ ControllerMqttClient.prototype.handleSetCommand = function(command, value) {
       self.commandRouter.volumioRestart();
       break;
     case 'shutdown':
-      self.commandRouter.shutdown();
+      let delay = parseInt(value, 10);
+
+      if (isNaN(delay) || delay < 0 || delay > 60) {
+        self.errorLog('Invalid shutdown delay: ' + delay);
+      } else if (delay === 0) {
+        self.commandRouter.shutdown();
+      }
       break;
 
     default:
