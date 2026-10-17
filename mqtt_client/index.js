@@ -778,6 +778,10 @@ ControllerMqttClient.prototype.handleSetCommand = function(command, value) {
         self.errorLog('Invalid shutdown delay: ' + delay);
       } else if (delay === 0) {
         self.commandRouter.shutdown();
+      } else {
+        let h = Math.floor(delay / 60);
+        let m = delay % 60;
+        self.commandRouter.executeOnPlugin('miscellanea', 'alarm-clock', 'setSleep', {enabled: true, time: `${h}:${m}`, action: "poweroff"});
       }
       break;
 
