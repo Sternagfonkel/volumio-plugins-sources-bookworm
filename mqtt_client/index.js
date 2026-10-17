@@ -568,6 +568,7 @@ ControllerMqttClient.prototype.subscribeToCommands = function() {
 
   var commandTopics = [
     deviceTopic + '/command',
+    deviceTopic + '/relay/0/command',
     deviceTopic + '/set/+'
   ];
 
