@@ -622,11 +622,9 @@ ControllerMqttClient.prototype.handleJsonCommand = function(message) {
 
   try {
     var cmd = JSON.parse(message);
-    var command = cmd.command || cmd.cmd || cmd.action;
-    var value = cmd.value || cmd.val || cmd.data;
 
-    if (command) {
-      self.handleSetCommand(command, value !== undefined ? String(value) : '');
+    if (cmd.command) {
+      self.handleSetCommand(cmd.command, cmd.value !== undefined ? String(cmd.value) : '');
     } else {
       self.errorLog('JSON command missing command field: ' + message);
     }
