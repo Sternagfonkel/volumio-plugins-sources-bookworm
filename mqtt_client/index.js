@@ -831,7 +831,7 @@ ControllerMqttClient.prototype.startStatePublishing = function() {
   }
 };
 
-ControllerMqttClient.prototype.publishCurrentState = function() {
+ControllerMqttClient.prototype.publishCurrentState = async function() {
   var self = this;
 
   if (!self.connected || !self.mqttClient) {
@@ -841,9 +841,9 @@ ControllerMqttClient.prototype.publishCurrentState = function() {
   try {
     // volumioGetState returns state directly, not a promise
     var state = self.commandRouter.volumioGetState();
-    if (state) {
-      self.publishState(state);
-    }
+    self.publishState(state);
+    var sleep = await self.commandRouter.executeOnPlugin('miscellanea', 'alarm-clock', 'getSleep', {});
+    self.publishSleepState(sleep);
   } catch (err) {
     self.errorLog('Failed to get Volumio state: ' + err);
   }
@@ -884,7 +884,7 @@ ControllerMqttClient.prototype.publishState = function(state) {
   if (self.config.get('publish_full_state', true)) {
     var fullStateTopic = baseTopic + '/status';
     var payload = JSON.stringify(mqttState);
-    
+
     self.mqttClient.publish(fullStateTopic, payload, { qos: qos, retain: retain });
     self.debugLog('Published full state to: ' + fullStateTopic);
   }
@@ -910,7 +910,6 @@ ControllerMqttClient.prototype.publishState = function(state) {
     Object.keys(individualTopics).forEach(function(subTopic) {
       var topic = baseTopic + '/' + subTopic;
       var value = individualTopics[subTopic];
-      
       self.mqttClient.publish(topic, value, { qos: qos, retain: retain });
     });
 
@@ -918,6 +917,31 @@ ControllerMqttClient.prototype.publishState = function(state) {
   }
 
   self.lastPublishedState = mqttState;
+};
+
+ControllerMqttClient.prototype.publishSleepState = function(sleep) {
+  var self = this;
+
+  if (!self.connected || !self.mqttClient || !sleep) {
+    return;
+  }
+
+  var qos = self.config.get('qos_state', 0);
+  var retain = self.config.get('retain_state', true);
+  var sleepStateTopic = self.baseTopic + '/' + self.deviceId + '/status/sleep';
+
+  // {"enabled":false,"time":"0:0","action":{"val":"stop","text":"Musik anhalten"}}
+  const remainingSleep = sleep.time.split(":")
+
+  var mqttSleep = {
+    enabled: sleep.enabled,
+    time: parseInt(remainingSleep[0]) * 60 + parseInt(remainingSleep[1]),
+    action: sleep.action.val
+  };
+
+  var payload = JSON.stringify(mqttSleep);
+  self.mqttClient.publish(sleepStateTopic, payload, { qos: qos, retain: retain });
+  self.debugLog('Published sleep state to: ' + sleepStateTopic);
 };
 
 // ============================================================================
