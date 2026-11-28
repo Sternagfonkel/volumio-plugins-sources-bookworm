@@ -1,6 +1,11 @@
+/*
+contribution :Paolo Sabatino, squadgazzz
+November 2026
+*/
+
 "use strict";
 
-const { execSync } = require("child_process");
+const { execFile } = require("child_process");
 const { spawn } = require("child_process");
 const fs = require("fs");
 
@@ -10,13 +15,14 @@ let counter = 0;
  * CamillaDsp class to handle the external process
  * spawned as child process
  */
-let CamillaDsp = function (logger) {
+let CamillaDsp = function (logger, onStreamOpen) {
 
     const cdPath = "/data/plugins/audio_interface/fusiondsp/camilladsp"
     const cdLog = "/tmp/camilladsp.log";
     const cdLogLevel = "warn";
     const cdPortWs = 9876;
     const cdPathConfig = "/data/configuration/audio_interface/fusiondsp/camilladsp.yml";
+    const cdFifo = "/tmp/fusiondspfifo";
 
     // Respawn backoff settings
     const baseRespawnDelayMs = 1000;
@@ -28,7 +34,7 @@ let CamillaDsp = function (logger) {
     const stopTimeoutMs = 3000;        // wait this long for SIGTERM before SIGKILL
     const stopPollIntervalMs = 50;
     const deviceReleaseDelayMs = 300;  // let ALSA finish releasing the output device
-
+    const loggerPrefix = "FusionDsp - CamillaDsp-js ";
     let run = false;
     let camilla = null;
     let uniqueid = ++counter;
@@ -39,9 +45,25 @@ let CamillaDsp = function (logger) {
     let respawnStopped = false;
 
     /**
+     * True while a player has the FIFO open. The volumiofifo ALSA plugin keeps
+     * its own read end open for as long as the device is open. With CamillaDSP
+     * gone, a non-blocking open for writing only succeeds if that reader exists.
+     */
+    let streamIsOpen = function() {
+
+        try {
+            fs.closeSync(fs.openSync(cdFifo, fs.constants.O_WRONLY | fs.constants.O_NONBLOCK));
+            return true;
+        } catch (e) {
+            return false; // ENXIO: no reader, so no player has the device open
+        }
+
+    };
+
+    /**
      * Listener for event sent on camilladsp process termination.
      * The process may terminate either because FIFO has been closed (hence
-     * we need to respawn the process immediately) or because of an error.
+     * we wait for the next stream, see below) or because of an error.
      * In case of error, we wait with exponential backoff to avoid hogging CPU.
      * If too many consecutive quick respawns occur, stop respawning entirely.
      */
@@ -50,7 +72,7 @@ let CamillaDsp = function (logger) {
         let timeout = 0;
         let uptime = Date.now() - lastSpawnTime;
 
-        logger.debug("close event");
+        logger.debug(loggerPrefix + "close event");
 
         // Nullify the camilla process since it has been fully terminated
         camilla = null;
@@ -60,14 +82,37 @@ let CamillaDsp = function (logger) {
         if (run === false)
             return;
 
+        // Code 0 means the player closed the FIFO. A respawn now would start
+        // with the last stream's sample rate. If the next track has a different
+        // rate, its first moments would play at the wrong speed until
+        // checksamplerate restarts CamillaDSP. So leave the start to
+        // checksamplerate, which knows the rate.
+        if (code === 0) {
+
+            if (!streamIsOpen()) {
+                logger.info(loggerPrefix + "camilladsp stream ended, waiting for the next one");
+                return;
+            }
+
+            // The next stream is already open. Its params may have arrived
+            // while this process was still exiting, so ask for another read.
+            if (onStreamOpen && onStreamOpen()) {
+                logger.info(loggerPrefix + "camilladsp stream ended, next one already open");
+                return;
+            }
+
+        }
+
         // If respawning was stopped due to too many failures, don't respawn
         if (respawnStopped) {
-            logger.warn(`camilladsp respawn stopped due to repeated failures; not respawning`);
+            logger.warn(loggerPrefix + "camilladsp respawn stopped due to repeated failures; not respawning");
             return;
         }
 
-        // Check uptime: if process was up long enough, reset respawn count
-        if (uptime >= respawnCountResetMs) {
+        // Reset the count after a long enough run, or after a clean exit.
+        // Code 0 means the FIFO writer closed. Some players do that on every
+        // track skip, so it is not a failure.
+        if (uptime >= respawnCountResetMs || code === 0) {
             consecutiveRespawns = 0;
         }
 
@@ -76,7 +121,7 @@ let CamillaDsp = function (logger) {
 
         // Check if we've exceeded max consecutive respawns
         if (consecutiveRespawns > maxConsecutiveRespawns) {
-            logger.error(`camilladsp exceeded max consecutive respawns (${maxConsecutiveRespawns}); stopping respawn. Plugin restart required.`);
+            logger.error(loggerPrefix + `camilladsp exceeded max consecutive respawns (${maxConsecutiveRespawns}); stopping respawn. Plugin restart required.`);
             respawnStopped = true;
             return;
         }
@@ -89,8 +134,8 @@ let CamillaDsp = function (logger) {
             timeout = Math.min(baseRespawnDelayMs * Math.pow(2, consecutiveRespawns - 1), maxRespawnDelayMs);
         }
 
-        logger.debug(`camilladsp close event, exit code ${code}, signal ${signal}`);
-        logger.info(`camilladsp respawn in ${timeout} ms (attempt ${consecutiveRespawns}/${maxConsecutiveRespawns})`);
+        logger.debug(loggerPrefix + `camilladsp close event, exit code ${code}, signal ${signal}`);
+        logger.info(loggerPrefix + `camilladsp respawn in ${timeout} ms (attempt ${consecutiveRespawns}/${maxConsecutiveRespawns})`);
 
         setTimeout(function() {
 
@@ -100,14 +145,20 @@ let CamillaDsp = function (logger) {
             // In case of error, cleanup the FIFO before starting, so it won't be
             // kept in wait state and stall the whole pipeline
             if (code > 0) {
-                try {
-                    execSync("/bin/dd if=/tmp/fusiondspfifo of=/dev/null bs=32k iflag=nonblock");
-                } catch (e) {
-                    // pass
-                }
+                execFile("/bin/dd", [
+                    "if=/tmp/fusiondspfifo",
+                    "of=/dev/null",
+                    "bs=32k",
+                    "iflag=nonblock"
+                ], function(error) {
+                    if (error) {
+                        logger.debug(loggerPrefix + `Could not flush CamillaDSP FIFO before respawn: ${error.message}`);
+                    }
+                    processSpawn();
+                });
+            } else {
+                processSpawn();
             }
-
-            processSpawn();
 
         }, timeout);
 
@@ -119,7 +170,7 @@ let CamillaDsp = function (logger) {
      */
     let listenerExit = function(code, signal) {
 
-        logger.debug(`camilladsp exit event, exit code ${code}, signal ${signal}`);
+        logger.debug(loggerPrefix + `camilladsp exit event, exit code ${code}, signal ${signal}`);
 
     };
 
@@ -131,6 +182,9 @@ let CamillaDsp = function (logger) {
     let processSpawn = function() {
 
         let args;
+
+        if (run === false)
+            return false;
 
         if (camilla !== null)
             return false;
@@ -145,12 +199,12 @@ let CamillaDsp = function (logger) {
             cdPathConfig
         ];
 
-        logger.debug(`camilladsp spawning process`);
+        logger.debug(loggerPrefix + `camilladsp spawning process`);
 
         camilla = spawn(cdPath, args);
         lastSpawnTime = Date.now();
 
-     //   logger.info(`camilladsp spawned new process with pid ${camilla.pid}, instance ${uniqueid}, run: ${run}`);
+     //   logger.info(loggerPrefix + `camilladsp spawned new process with pid ${camilla.pid}, instance ${uniqueid}, run: ${run}`);
 
         //camilla.on("exit", listenerExit);
         camilla.on("close", listenerClose);
@@ -230,7 +284,7 @@ let CamillaDsp = function (logger) {
 
             pid = camilla.pid;
 
-            logger.info(`camilladsp stopping service pid ${pid}...`);
+            logger.info(loggerPrefix + `camilladsp stopping service pid ${pid}...`);
 
             // A deliberate stop must not look like a crash. Without this, a
             // stop() immediately followed by start() lets the queued close event
@@ -242,7 +296,7 @@ let CamillaDsp = function (logger) {
 
             if (waitForExit(pid, stopTimeoutMs) === false) {
 
-                logger.warn(`camilladsp pid ${pid} still alive after ${stopTimeoutMs} ms, sending SIGKILL`);
+                logger.warn(loggerPrefix + `camilladsp pid ${pid} still alive after ${stopTimeoutMs} ms, sending SIGKILL`);
 
                 camilla.kill("SIGKILL");
                 waitForExit(pid, stopTimeoutMs);
@@ -259,11 +313,11 @@ let CamillaDsp = function (logger) {
             // leaves the fifo with no reader.
             sleepSync(deviceReleaseDelayMs);
 
-            logger.debug(`camilladsp stopped pid ${pid}`);
+            logger.debug(loggerPrefix + `camilladsp stopped pid ${pid}`);
 
         } catch (e) {
 
-            logger.error(`camilladsp processStop exception. Reason: ${e}`);
+            logger.error(loggerPrefix + `camilladsp processStop exception. Reason: ${e}`);
 
         }
 
@@ -283,12 +337,74 @@ let CamillaDsp = function (logger) {
 
         if (processSpawn() === false) {
 
-            logger.warn(`camilladsp start requested but instance ${uniqueid} is already running, ignoring`);
+            logger.warn(loggerPrefix + `camilladsp start requested but instance ${uniqueid} is already running, ignoring`);
             return;
 
         }
 
-        logger.info(`camilladsp service started and running in background, instance ${uniqueid}`);
+        logger.info(loggerPrefix + `camilladsp service started and running in background, instance ${uniqueid}`);
+
+    };
+
+    /**
+     * Ask CamillaDSP to reload its configuration using its documented SIGHUP
+     * handler, without requiring the optional websocket listener.
+     */
+    this.reload = function() {
+
+        return new Promise(function(resolve, reject) {
+
+            // Between streams there is no process to reload. The next start
+            // reads the config file anyway.
+            if (run === true && camilla === null) {
+                resolve();
+                return;
+            }
+
+            if (run === false || camilla === null || camilla.exitCode !== null || camilla.signalCode !== null) {
+                reject(new Error("CamillaDSP is not running; cannot reload configuration"));
+                return;
+            }
+
+            try {
+
+                if (camilla.kill("SIGHUP") === false) {
+                    reject(new Error("Could not send SIGHUP to CamillaDSP"));
+                    return;
+                }
+
+                logger.info("CamillaDSP configuration reload requested with SIGHUP");
+                resolve();
+
+            } catch (e) {
+
+                reject(e);
+
+            }
+
+        });
+
+    };
+
+    /**
+     * Like start(), but leaves the spawn to the first stream, so CamillaDSP
+     * starts with that stream's rate instead of a guessed one.
+     */
+    this.waitForStream = function() {
+
+        run = true;
+        consecutiveRespawns = 0;
+        respawnStopped = false;
+
+        logger.info(loggerPrefix + `camilladsp waiting for the first stream, instance ${uniqueid}`);
+
+    };
+
+    this.streamIsOpen = streamIsOpen;
+
+    this.isRunning = function() {
+
+        return camilla !== null;
 
     };
 
@@ -302,11 +418,10 @@ let CamillaDsp = function (logger) {
 
         processStop();
 
-        logger.info(`camilladsp service terminated, instance ${uniqueid}`);
+        logger.info(loggerPrefix + `camilladsp service terminated, instance ${uniqueid}`);
 
     }
 
 };
 
 module.exports = { CamillaDsp };
-

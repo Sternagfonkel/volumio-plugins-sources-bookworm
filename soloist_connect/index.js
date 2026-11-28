@@ -90,6 +90,10 @@ const SEEK_COALESCE_DEFAULT_MS = 200;
 const SEEK_COALESCE_MAX_MS = 2000;
 const INACTIVE_HOLD_DEFAULT_MS = 2000;
 const INACTIVE_HOLD_MAX_MS = 10000;
+// A handover can report playing before is_active. The refusal is replayed
+// only from device_changed, and only inside this window. Past it, activation
+// is a new selection and must not claim.
+const CLAIM_DEFER_MS = 2000;
 const QUEUE_FETCH_DEFAULT_MS = 2500;
 const QUEUE_FETCH_MAX_MS = 10000;
 // How close to the end of a queue-mode row a buffering event has to be for it
@@ -176,6 +180,7 @@ function SoloistConnect(context) {
   this.qualityGrowthTimer = null;
   this.qualityGrowthCount = 0;
   this.pendingYieldAt = 0; // yield in progress; leftover play must not reclaim
+  this.claimDeferredAt = 0; // refused play waiting for device_changed; 0 means none
   this.takeoverInFlight = false;
   this.lastStateRefreshAt = 0; // throttle for unsolicited get_state requests
   this.seekCommandTimer = null;
@@ -187,6 +192,7 @@ function SoloistConnect(context) {
   this.queueUri = '';   // the URI core asked us to play for this row
   this.queueIndex = -1; // the queue position that row occupies
   this.queueStartTimer = null; // waiting for the row we asked for to start
+  this.endedQueueUri = ''; // the row already handed back; its terminal state is not a new session
   // uri -> Soloist queue item, harvested from events. explodeUri has no
   // Spotify Web API to ask, so a playlist row shows what we have already seen.
   this.trackCache = new Map();
@@ -194,13 +200,6 @@ function SoloistConnect(context) {
   // written into Volumio's play queue.
   this.spotifyQueue = { previous: [], upcoming: [] };
   this.queueWaiters = [];
-  // True after handleBrowseUri for our tile. Unsolicited queue_changed is
-  // capped at 10; a watching tile asks get_queue again so the page stays
-  // complete. Cleared when the tile is removed.
-  this.browseWatching = false;
-  this.browseRefreshTimer = null;
-  this.browseRefreshInFlight = false;
-  this.browseRefreshDirty = false;
   this.freshnessTimer = null;
   this.binaryUpdateBusy = false;
 }
@@ -996,8 +995,65 @@ SoloistConnect.prototype.sendCommand = function (payload) {
 // Soloist's WebSocket API does not expose codec/samplerate/bitdepth.
 // Audio leaves through pcm.volumio, so report the ALSA hw_params of any
 // open playback stream (the shared AAMPP chain).
+//
+// With FusionDSP in the chain, /proc/asound shows the card below CamillaDSP,
+// which is CamillaDSP's output rate, not the stream's. FusionDSP's own ALSA
+// hook (volumiohook, hw_params_command in its asound contribution) writes the
+// stream's parameters as "rate,format,channels,bits" to
+// FUSIONDSP_STREAM_PARAMS at hw_params time, the same moment /proc/asound is
+// populated, so that file is preferred while it is fresh. A file older than
+// FUSIONDSP_STREAM_PARAMS_FRESH_MS is a previous stream's, possibly another
+// source's, and is ignored; so is the file of a FusionDSP that is disabled,
+// whose hook no longer fires.
+const FUSIONDSP_STREAM_PARAMS = '/tmp/fusiondsp_stream_params.log';
+const FUSIONDSP_STREAM_PARAMS_FRESH_MS = 15000;
+
+function audioSpecFrom(rate, fmt, channels, bits, source) {
+  let bitdepth = '';
+  if (bits === 16 || /S16/.test(fmt)) bitdepth = '16 bit';
+  else if (bits === 24 || /S24/.test(fmt)) bitdepth = '24 bit';
+  else if (bits === 32 || /S32|FLOAT/.test(fmt)) bitdepth = '32 bit';
+  return {
+    samplerate: rate ? (rate / 1000).toFixed(rate % 1000 === 0 ? 0 : 1) + ' kHz' : '',
+    bitdepth: bitdepth,
+    channels: channels || 2,
+    source: source,
+  };
+}
+
+SoloistConnect.parseFusionStreamParams = function (text) {
+  const fields = String(text || '').trim().split(',');
+  const rate = parseInt(fields[0], 10);
+  if (!rate || rate < 8000 || rate > 768000) return null;
+  const fmt = (fields[1] || '').trim();
+  const channels = parseInt(fields[2], 10) || 0;
+  const bits = parseInt(fields[3], 10) || 0;
+  return audioSpecFrom(rate, fmt, channels, bits, 'fusiondsp');
+};
+
+SoloistConnect.prototype.readFusionStreamParams = function (now) {
+  const file = this.fusionStreamParamsPath || FUSIONDSP_STREAM_PARAMS;
+  let mtime;
+  let text;
+  try {
+    mtime = fs.statSync(file).mtimeMs;
+    text = fs.readFileSync(file, 'utf8');
+  } catch (e) {
+    return null;
+  }
+  if ((now || Date.now()) - mtime > FUSIONDSP_STREAM_PARAMS_FRESH_MS) return null;
+  return SoloistConnect.parseFusionStreamParams(text);
+};
+
 SoloistConnect.prototype.fetchAudioSpec = function () {
   const self = this;
+  const fusion = this.readFusionStreamParams(Date.now());
+  if (fusion) {
+    this.audioSpec = fusion;
+    this.logger.info('SoloistConnect: stream parameters from FusionDSP: ' +
+      fusion.samplerate + ' ' + fusion.bitdepth + ' ' + fusion.channels + ' ch');
+    return;
+  }
   exec(
     'sh -c "cat /proc/asound/card*/pcm*p/sub*/hw_params 2>/dev/null"',
     { timeout: 5000 },
@@ -1011,17 +1067,7 @@ SoloistConnect.prototype.fetchAudioSpec = function () {
       const rate = rateM ? parseInt(rateM[1], 10) : 0;
       const fmt = fmtM ? fmtM[1] : '';
       const channels = chM ? parseInt(chM[1], 10) : 2;
-
-      let bitdepth = '';
-      if (/S16/.test(fmt)) bitdepth = '16 bit';
-      else if (/S24/.test(fmt)) bitdepth = '24 bit';
-      else if (/S32|FLOAT/.test(fmt)) bitdepth = '32 bit';
-
-      self.audioSpec = {
-        samplerate: rate ? (rate / 1000).toFixed(rate % 1000 === 0 ? 0 : 1) + ' kHz' : '',
-        bitdepth: bitdepth,
-        channels: channels || 2,
-      };
+      self.audioSpec = audioSpecFrom(rate, fmt, channels, 0, 'alsa');
     }
   );
 };
@@ -1643,7 +1689,6 @@ SoloistConnect.prototype.handleEvent = function (msg) {
       this.loggedIn = msg.logged_in === true;
       this.updateActive(msg);
       if (msg.logged_in) this.sendCommand({ command: 'get_state' });
-      this.pushQueueBrowse();
       break;
 
     case 'playback_state':
@@ -1656,10 +1701,13 @@ SoloistConnect.prototype.handleEvent = function (msg) {
         this.setStatus(msg.status);
         this.applyPosition(msg.position);
         if (incomingUri) this.applyItem(msg.item);
-        if (incomingUri && incomingUri !== prevUri) this.scheduleBrowseRefresh();
         // Active with no item and nothing held: a handover that arrived as a
-        // bare state. Ask rather than publish a blank.
-        else if (this.active && !this.state.uri) this.requestStateRefresh();
+        // bare state. Ask rather than publish a blank. The URI-change guard
+        // stays as it was when a browse refresh sat in the other branch, so
+        // the ask fires exactly when it did before.
+        if (!(incomingUri && incomingUri !== prevUri) && this.active && !this.state.uri) {
+          this.requestStateRefresh();
+        }
         if (typeof msg.volume === 'number') this.applySoloistVolume(msg.volume);
         // End of the current track: Soloist repeats that item as buffering
         // before track_changed. Publishing it is what metavolumio latched.
@@ -1691,16 +1739,11 @@ SoloistConnect.prototype.handleEvent = function (msg) {
       ) {
         this.cacheItem(msg.item);
         this.endQueueRow('track_changed to ' + this.itemUri(msg.item));
-        this.scheduleBrowseRefresh();
         break;
       }
       if (this.itemUri(msg.item)) this.applyItem(msg.item);
       this.logVerbose('track_changed uri=' + (this.state.uri || '') +
         ' title=' + JSON.stringify(this.state.title || ''));
-      // Now playing on the tile can move immediately; upcoming is refreshed
-      // with a full get_queue because the broadcast event is capped at 10.
-      this.pushQueueBrowse();
-      this.scheduleBrowseRefresh();
       if (!this.state.uri) this.requestStateRefresh();
       else this.pushStateNow();
       break;
@@ -1735,12 +1778,9 @@ SoloistConnect.prototype.handleEvent = function (msg) {
         for (const row of rows) {
           if (row && row.item) this.cacheItem(row.item);
         }
-        const waiting = this.queueWaiters.length > 0;
+        // A get_queue reply resolves the browse that asked for it. An
+        // unsolicited event is only remembered; nothing is pushed to clients.
         this.rememberQueue(msg);
-        // A get_queue reply is the full list. An unsolicited event is not;
-        // ask again if the tile is open so the page does not shrink to 10.
-        if (waiting) this.pushQueueBrowse();
-        else this.scheduleBrowseRefresh();
       }
       break;
 
@@ -1756,6 +1796,7 @@ SoloistConnect.prototype.handleEvent = function (msg) {
 
     case 'device_changed':
       this.updateActive(msg);
+      if (msg.is_active === true) this.claimDeferredPlay(msg);
       break;
 
     case 'position_sync':
@@ -1783,21 +1824,46 @@ SoloistConnect.prototype.handleEvent = function (msg) {
   }
 };
 
+// device_changed carries is_active and no playback status. Replay a refused
+// play from that edge only. playback_state and auth_state already ran
+// updateActive; their own handlers decide status. A paused or idle status,
+// queue mode, and an aged refusal drop the memory.
+SoloistConnect.prototype.claimDeferredPlay = function (msg) {
+  if (!this.claimDeferredAt) return;
+  if (this.queueMode || Date.now() - this.claimDeferredAt > CLAIM_DEFER_MS) {
+    this.claimDeferredAt = 0;
+    return;
+  }
+  const status = msg && msg.status;
+  if (status && status !== 'playing' && status !== 'buffering') {
+    this.claimDeferredAt = 0;
+    return;
+  }
+  this.logger.info('SoloistConnect: claiming deferred play: is_active=true');
+  this.setStatus('playing');
+};
+
 SoloistConnect.prototype.setStatus = function (soloistStatus) {
   const mapped = this.mapStatus(soloistStatus);
+  if (soloistStatus !== 'playing' && soloistStatus !== 'buffering') {
+    this.claimDeferredAt = 0;
+  }
   if (mapped === 'play' && this.state.status !== 'play') {
     if (this.pendingYieldAt && Date.now() - this.pendingYieldAt < 1500 &&
         !this.isCurrentService()) {
+      this.claimDeferredAt = 0;
       this.state.status = 'pause';
       this.syncSeekTimer();
       return;
     }
     if (!this.queueMode && !this.deviceActive && !this.isCurrentService()) {
       this.logger.info('SoloistConnect: not claiming: playing while is_active=false');
+      this.claimDeferredAt = Date.now();
       this.state.status = 'pause';
       this.syncSeekTimer();
       return;
     }
+    this.claimDeferredAt = 0;
     this.pendingYieldAt = 0;
     this.lastPlayTransitionAt = Date.now();
     // The ALSA stream only exists once playback starts. At WebSocket connect
@@ -2317,6 +2383,7 @@ SoloistConnect.prototype.leaveQueueMode = function (reason, reclaim) {
   this.queueMode = false;
   this.queueUri = '';
   this.queueIndex = -1;
+  this.endedQueueUri = '';
   // The phone taking the session mid-row does not produce a fresh play
   // transition, so setStatus would never claim. Claim here instead. Core
   // stopping us is the opposite case and must not reclaim.
@@ -2420,9 +2487,14 @@ SoloistConnect.prototype.endQueueRow = function (reason) {
   this.state.status = 'stop';
   this.state.seek = (this.state.duration || 0) * 1000;
   const snapshot = this.stateSnapshot();
+  // The URI has to survive leaveQueueMode, which clears it. Soloist emits
+  // the terminal paused state of this row after core has already armed the
+  // next one. That event is the remainder of this row, not a new session.
+  const ended = this.queueUri;
   // Leave before the stop publish: syncState will play the next service in
   // the same turn, and that service is not us.
   this.leaveQueueMode('row ended', false);
+  this.endedQueueUri = ended;
   const publish = () => this.publishState(snapshot);
   // stop() and unsetVolatile wait for the PCM. Publishing stop immediately
   // lets core open MPD on a card we still hold. If we already released,
@@ -2439,8 +2511,32 @@ SoloistConnect.prototype.endQueueRow = function (reason) {
 //
 // Returns true when the event has been consumed and must not be published as
 // ordinary playback.
+// Terminal state of the row already returned to core. Paused, idle, or
+// buffering on its duration. A play of that URI from the start is a new
+// session and falls through.
+SoloistConnect.prototype.endedRowRemainder = function (msg, incomingUri) {
+  if (!this.endedQueueUri || !incomingUri || incomingUri !== this.endedQueueUri) {
+    return false;
+  }
+  if (incomingUri === this.queueUri) return false;
+  const status = msg && msg.status;
+  if (status === 'paused' || status === 'idle') return true;
+  const durationMs = this.itemMeta(msg.item).durationMs;
+  const positionMs = Number(
+    msg.position && msg.position.position_ms != null
+      ? msg.position.position_ms
+      : NaN
+  );
+  return status === 'buffering' &&
+    durationMs > 0 &&
+    Number.isFinite(positionMs) &&
+    durationMs - positionMs <= QUEUE_END_WINDOW_MS;
+};
+
 SoloistConnect.prototype.checkQueueRow = function (msg, incomingUri) {
   if (!this.queueMode) return false;
+
+  if (this.endedRowRemainder(msg, incomingUri)) return true;
 
   // Context alone is not a session move: play of a track URI may name the
   // album as context while the item is still our row. Only the item URI
@@ -2762,8 +2858,6 @@ SoloistConnect.prototype.addToBrowseSources = function () {
 };
 
 SoloistConnect.prototype.removeFromBrowseSources = function () {
-  this.browseWatching = false;
-  this.clearBrowseRefreshTimer();
   if (typeof this.commandRouter.volumioRemoveToBrowseSources !== 'function') return;
   try {
     this.commandRouter.volumioRemoveToBrowseSources(BROWSE_NAME);
@@ -2968,82 +3062,21 @@ SoloistConnect.prototype.isBrowseUri = function (uri) {
   return uri === BROWSE_URI || uri.indexOf(BROWSE_URI + '/') === 0;
 };
 
-SoloistConnect.prototype.clearBrowseRefreshTimer = function () {
-  if (this.browseRefreshTimer) {
-    clearTimeout(this.browseRefreshTimer);
-    this.browseRefreshTimer = null;
-  }
-};
-
-// Rebuild the open tile. Volumio browse is request/response; this is the
-// only way an open page sees queue_changed. Sections stay split.
-SoloistConnect.prototype.pushQueueBrowse = function (queue) {
-  if (!this.browseWatching || !this.queuePlaybackEnabled()) return;
-  if (typeof this.commandRouter.broadcastMessage !== 'function') return;
-  try {
-    this.commandRouter.broadcastMessage(
-      'pushBrowseLibrary',
-      this.buildQueueBrowse(queue || this.spotifyQueue)
-    );
-  } catch (e) {
-    this.logger.warn('SoloistConnect: could not refresh browse: ' + e.message);
-  }
-};
-
-// Unsolicited queue_changed is capped at 10. Ask for the full list, and
-// collapse a track_changed + queue_changed pair into one get_queue.
-SoloistConnect.prototype.scheduleBrowseRefresh = function () {
-  if (!this.browseWatching || !this.queuePlaybackEnabled()) return;
-  if (this.browseRefreshInFlight) {
-    this.browseRefreshDirty = true;
-    return;
-  }
-  if (this.browseRefreshTimer) return;
-  const self = this;
-  this.browseRefreshTimer = setTimeout(function () {
-    self.browseRefreshTimer = null;
-    self.refreshQueueBrowse();
-  }, 50);
-};
-
-SoloistConnect.prototype.refreshQueueBrowse = function () {
-  if (!this.browseWatching || !this.queuePlaybackEnabled()) return;
-  if (this.browseRefreshInFlight) {
-    this.browseRefreshDirty = true;
-    return;
-  }
-  if (!this.loggedIn || !this.wsIsOpen()) {
-    this.pushQueueBrowse();
-    return;
-  }
-  this.browseRefreshInFlight = true;
-  this.browseRefreshDirty = false;
-  const self = this;
-  this.fetchSpotifyQueue()
-    .then(function (queue) {
-      self.browseRefreshInFlight = false;
-      self.pushQueueBrowse(queue);
-      if (self.browseRefreshDirty) self.scheduleBrowseRefresh();
-    })
-    .fail(function () {
-      self.browseRefreshInFlight = false;
-      self.pushQueueBrowse();
-      if (self.browseRefreshDirty) self.scheduleBrowseRefresh();
-    });
-};
-
+// The page is a plain read. Volumio browse is request/response and a plugin
+// is handed only the URI, never the client, so the page cannot be refreshed
+// for the one client that has it open; a broadcast reaches every client and
+// navigates them all. The page is complete at open (full get_queue, because
+// the unsolicited queue_changed is capped at 10) and a change shows on the
+// next open.
 SoloistConnect.prototype.handleBrowseUri = function (curUri) {
   const defer = libQ.defer();
   const self = this;
   const uri = typeof curUri === 'string' ? curUri : '';
   if (!this.queuePlaybackEnabled() || !this.isBrowseUri(uri)) {
-    this.browseWatching = false;
-    this.clearBrowseRefreshTimer();
     defer.resolve(this.browsePage([]));
     return defer.promise;
   }
 
-  this.browseWatching = true;
   this.fetchSpotifyQueue()
     .then(function (queue) {
       defer.resolve(self.buildQueueBrowse(queue));
@@ -3168,7 +3201,13 @@ SoloistConnect.prototype.stop = function () {
     this.logger.info('SoloistConnect: ignoring stop echo from volatile setup');
     return libQ.resolve();
   }
+  // Next stops this service and then plays the following row. The pause
+  // acknowledgement is the remainder of the row just stopped. leaveQueueMode
+  // clears that memory, so it is written back, the same as endQueueRow.
+  // A stop while queue mode is off forgets any leftover row.
+  const ended = this.queueMode ? this.queueUri : '';
   this.leaveQueueMode('core stopped this service', false);
+  this.endedQueueUri = ended;
   this.clearPendingSeek();
   this.clearInactiveHold();
   this.clearQualityRetry();

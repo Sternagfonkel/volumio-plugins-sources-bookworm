@@ -6,13 +6,13 @@
  * Two jobs. The interface itself: static files under ui/, registered with Volumio as a third-party
  * interface on start (Settings → System → User Interface layout design), taken out again on stop.
  * And the place the interface keeps its settings: the theme (dark, light, system), the ambient
- * display and the pins — a set of static files has nowhere to keep anything, so a choice made in
+ * display, the pins and the sources shown in the menu — a set of static files has nowhere to keep anything, so a choice made in
  * one browser never reached another, and a display the player drives on HDMI could not be told
  * anything at all. The plugin answers a screen that asks and pushes every accepted change to all.
  *
  * Contract (the interface's side: core/store/companion.ts):
  *   callMethod user_interface/artwork_one getSettings {}             -> pushArtworkSettings to the caller
- *   callMethod user_interface/artwork_one setSettings {theme?, ambient?, pins?}
+ *   callMethod user_interface/artwork_one setSettings {theme?, ambient?, pins?, menu?, menuOrder?}
  *                                                                    -> pushArtworkSettings to everyone
  * A key is absent until someone chooses it. A partial payload never clears the other keys.
  * (The interface also asks the old endpoint miscellanea/artwork_companion, for a script install
@@ -37,11 +37,13 @@ var libQ = core('kew');
 var VConf = core('v-conf');
 var fs = require('fs');
 var path = require('path');
+var execFileSync = require('child_process').execFileSync;
 
 var THEMES = ['dark', 'light', 'system'];
 var DELAYS = [-1, 0, 1, 2, 5, 10];   // -1: always in ambient
 var TEXT_SIZES = ['s', 'm', 'l', 'xl'];
 var LAYOUTS = ['cover', 'clock', 'bleed'];
+var BACKGROUNDS = ['still', 'aurora'];   // the blurred cover alone, or soft colours from it drifting behind
 var CLOCKS = ['24', '12'];
 var EVENT = 'pushArtworkSettings';
 
@@ -55,8 +57,12 @@ var PATHS = {
   ACTIVE_UI: ROOT + '/data/active_volumio_ui',
   CORE_UI_LIST: ROOT + '/volumio/volumioUisList.json',
   SCRIPT_INSTALL: ROOT + '/data/artwork-ui',   // Artwork One 1.x–3.1 put by the older scripts/install.sh
-  OLD_CONF: ROOT + '/data/configuration/miscellanea/artwork_companion/config.json'
+  OLD_CONF: ROOT + '/data/configuration/miscellanea/artwork_companion/config.json',
+  DOWNLOAD: ROOT + '/tmp/downloaded_plugin.zip',   // where the core puts a plugin it is about to install or update
+  CORE_TEMP: ROOT + '/data/temp'                    // where it unpacks it; removed when the update ends, well or not
 };
+var PLUGIN_NAME = 'artwork_one';
+var UPDATE_POLL = 1000, UPDATE_GIVE_UP = 10 * 60 * 1000;
 
 module.exports = ArtworkOne;
 
@@ -94,19 +100,77 @@ ArtworkOne.prototype.onStart = function () {
   return libQ.resolve();
 };
 
-// Stopped — disabled, uninstalled, or updated (the core stops a plugin before replacing its files
-// and starts it again only with Volumio): the interface leaves Volumio's list, and a player showing
-// it is switched to a core interface first, so nobody is left on a page nothing answers for. That
-// it was the active one is remembered: the next start brings it back.
+// Stopped — disabled or uninstalled: the interface leaves Volumio's list, and a player showing it is
+// switched to a core interface first, so nobody is left on a page nothing answers for. That it was the
+// active one is remembered: the next start brings it back.
+// Stopped for an update (the core stops a plugin before replacing its files, and starts it again only
+// with Volumio): the interface stays where it is — the new files arrive in the same folder — and the
+// plugin starts itself again once the core is done, so it does not sit there "On" but inactive with the
+// player switched to Manifest until the next restart.
 ArtworkOne.prototype.onStop = function () {
   var self = this;
   try {
     var active = self.isActive();
-    if (active) { self.switchToCoreUI(); }
     self.config.set('wasActive', active);
+    if (self.isBeingUpdated()) {
+      self.logger.info('[artwork_one] stopped for an update: the interface stays, the plugin starts again when it is done');
+      self.awaitUpdate(active);
+      return libQ.resolve();
+    }
+    if (active) { self.switchToCoreUI(); }
     self.unregisterUI();
   } catch (e) { self.logger.error('[artwork_one] stop: ' + e); }
   return libQ.resolve();
+};
+
+// the core has downloaded a package and is stopping this plugin: an update of Artwork One (a disable or an
+// uninstall downloads nothing; an install of another plugin stops none). The package's own name decides.
+ArtworkOne.prototype.isBeingUpdated = function () {
+  var exists = false;
+  try { exists = fs.existsSync(this.paths.DOWNLOAD); } catch (e) { exists = false; }
+  return exists && this.packageName(this.paths.DOWNLOAD) === PLUGIN_NAME;
+};
+// the name in a plugin package's package.json, with the unzip the core itself uses ('' when unreadable)
+ArtworkOne.prototype.packageName = function (zip) {
+  var dir = path.join(require('os').tmpdir(), 'artwork-one-peek-' + process.pid);
+  try {
+    fs.mkdirSync(dir, { recursive: true });   // miniunzip will not create it
+    execFileSync('/usr/bin/miniunzip', ['-o', zip, 'package.json', '-d', dir], { timeout: 10000, stdio: 'ignore' });
+    return String(this.readJson(path.join(dir, 'package.json'), {}).name || '');
+  } catch (e) { return ''; }
+  finally { try { fs.rmSync(dir, { recursive: true, force: true }); } catch (e) { /* only a temp folder */ } }
+};
+
+// waits for the core to finish (it removes the download and its temp folder at the end, on success and on
+// failure alike), then starts the plugin through the core — its status reads STARTED again — and reloads
+// the screens that showed Artwork One, so they load the new files. A failed update that left no interface
+// behind switches the player to a core interface, as a stop would have.
+ArtworkOne.prototype.awaitUpdate = function (wasActive) {
+  var self = this, started = Date.now();
+  var busy = function () { try { return fs.existsSync(self.paths.DOWNLOAD) || fs.existsSync(self.paths.CORE_TEMP); } catch (e) { return false; } };
+  var tick = function () {
+    if (busy() && Date.now() - started < UPDATE_GIVE_UP) { self.updateTimer = setTimeout(tick, UPDATE_POLL); return; }
+    self.updateTimer = null;
+    self.afterUpdate(wasActive);
+  };
+  self.updateTimer = setTimeout(tick, UPDATE_POLL);
+};
+ArtworkOne.prototype.afterUpdate = function (wasActive) {
+  var self = this;
+  var hasUi = false;
+  try { hasUi = fs.existsSync(path.join(self.paths.UI_DIR, 'index.html')); } catch (e) { hasUi = false; }
+  if (!hasUi) {
+    self.logger.warn('[artwork_one] the update left no interface behind');
+    try { if (self.isActive()) { self.switchToCoreUI(); } self.unregisterUI(); } catch (e) { self.logger.error('[artwork_one] after the update: ' + e); }
+    return;
+  }
+  libQ.resolve()
+    .then(function () { return self.commandRouter.pluginManager.startPlugin('user_interface', PLUGIN_NAME); })
+    .then(function () {
+      self.logger.info('[artwork_one] updated and started again');
+      if (wasActive && self.isActive()) { self.setActiveUI(UI_NAME); }   // the Appearance switch reloads every screen: the new files load
+    })
+    .fail(function (e) { self.logger.error('[artwork_one] could not start again after the update: ' + e); });
 };
 
 // the player showed Artwork One when the plugin was last stopped (an update, or a disable the user
@@ -283,7 +347,43 @@ ArtworkOne.prototype.snapshot = function () {
   if (ambient) { out.ambient = ambient; }
   var pins = this.readPins();
   if (pins) { out.pins = pins; }
+  var menu = this.readMenu();
+  if (menu) { out.menu = menu; }
+  var order = this.readMenuOrder();
+  if (order) { out.menuOrder = order; }
   return out;
+};
+
+// the menu: the library's sources shown in the rail or not, by uri ({ randomizer: true, favourites: false });
+// a source nobody chose keeps the interface's default
+ArtworkOne.prototype.readMenu = function () {
+  var raw = this.config.get('menu');
+  if (!raw) { return null; }
+  try { return this.cleanMenu(typeof raw === 'string' ? JSON.parse(raw) : raw); } catch (e) { return null; }
+};
+
+// the menu's order: the sources' uris as the menu shows them (a source not listed follows, in Volumio's order)
+ArtworkOne.prototype.readMenuOrder = function () {
+  var raw = this.config.get('menuOrder');
+  if (!raw) { return null; }
+  try { return this.cleanMenuOrder(typeof raw === 'string' ? JSON.parse(raw) : raw); } catch (e) { return null; }
+};
+
+ArtworkOne.prototype.cleanMenuOrder = function (list) {
+  if (!Array.isArray(list)) { return null; }
+  var out = [];
+  list.forEach(function (uri) { if (typeof uri === 'string' && uri && uri.length <= 200 && out.indexOf(uri) < 0 && out.length < 60) { out.push(uri); } });
+  return out.length ? out : null;
+};
+
+ArtworkOne.prototype.cleanMenu = function (m) {
+  if (!m || typeof m !== 'object' || Array.isArray(m)) { return null; }
+  var out = {}, n = 0;
+  Object.keys(m).forEach(function (uri) {
+    if (!uri || uri.length > 200 || typeof m[uri] !== 'boolean' || n >= 60) { return; }
+    out[uri] = m[uri]; n++;
+  });
+  return n ? out : null;
 };
 
 // the pins: quick access on Home, up to 24, each only what a tile needs
@@ -321,6 +421,7 @@ ArtworkOne.prototype.cleanAmbient = function (a) {
   if (typeof a.on === 'boolean') { out.on = a.on; }
   if (DELAYS.indexOf(Number(a.delay)) > -1) { out.delay = Number(a.delay); }
   if (LAYOUTS.indexOf(a.layout) > -1) { out.layout = a.layout; }
+  if (BACKGROUNDS.indexOf(a.background) > -1) { out.background = a.background; }
   if (CLOCKS.indexOf(String(a.clock)) > -1) { out.clock = String(a.clock); }
   if (typeof a.night === 'boolean') { out.night = a.night; }
   if (isTime(a.nightFrom)) { out.nightFrom = a.nightFrom; }
@@ -329,6 +430,7 @@ ArtworkOne.prototype.cleanAmbient = function (a) {
   if (typeof a.hideVolume === 'boolean') { out.hideVolume = a.hideVolume; }
   if (typeof a.keysWake === 'boolean') { out.keysWake = a.keysWake; }   // a remote that types (Flirc) may leave the ambient screen up
   if (typeof a.transparency === 'boolean') { out.transparency = a.transparency; }   // the display's frosted glass, or solid surfaces
+  if (typeof a.queueNo === 'boolean') { out.queueNo = a.queueNo; }   // the place in the queue (#21) after the album on the ambient screen
   return Object.keys(out).length ? out : null;
 };
 
@@ -356,6 +458,17 @@ ArtworkOne.prototype.setSettings = function (data) {
       if (patch) { this.config.set('ambient', JSON.stringify(Object.assign({}, this.readAmbient() || {}, patch))); changed = true; }
       else { this.logger.warn('[artwork_one] refused ambient ' + JSON.stringify(d.ambient)); }
     }
+  }
+  if (d.menu !== undefined) {
+    // a choice merges into the others: one switch changes one source
+    var menu = this.cleanMenu(d.menu);
+    if (menu) { this.config.set('menu', JSON.stringify(Object.assign({}, this.readMenu() || {}, menu))); changed = true; }
+    else { this.logger.warn('[artwork_one] refused menu'); }
+  }
+  if (d.menuOrder !== undefined) {
+    var order = this.cleanMenuOrder(d.menuOrder);
+    if (order) { this.config.set('menuOrder', JSON.stringify(order)); changed = true; }
+    else { this.logger.warn('[artwork_one] refused menu order'); }
   }
   if (d.pins !== undefined) {
     var pins = this.cleanPins(d.pins);
